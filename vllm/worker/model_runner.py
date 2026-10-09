@@ -2059,6 +2059,13 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
                 sampling_metadata=model_input.sampling_metadata,
             )
 
+            from vllm.model_executor.layers.branch_probe import score_branch_probe
+            if not hasattr(self, "_branch_probe_cache"):
+                self._branch_probe_cache = {}
+            output.branch_probe_scores = score_branch_probe(
+                hidden_or_intermediate_states, model_input.sampling_metadata,
+                self._branch_probe_cache, logprobs=output.logprobs)
+
             # On-demand importance score computation: only when entropy exceeds
             # threshold for at least one tree-decoding sequence.
             if output is not None and model_input.attn_metadata is not None:

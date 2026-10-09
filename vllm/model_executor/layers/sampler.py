@@ -131,6 +131,8 @@ class SamplerOutput(
 
     # Optional attention importance scores calculated during decode.
     importance_scores: Optional[list[float]] = None
+    # Raw probe logits aligned with the rows of logprobs.
+    branch_probe_scores: Optional[list[float]] = None
 
     # Time taken in the forward pass for this across all workers
     model_forward_time: Optional[float] = None

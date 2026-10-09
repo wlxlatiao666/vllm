@@ -74,3 +74,39 @@ def test_leaf_budget_caps_each_split():
     legacy_params = TreeSearchParams(max_num_leaves=None)
     assert LLMEngine._cap_tree_branch_token_ids(
         group_with_leaf_count(99), token_ids, legacy_params) == token_ids
+
+
+def test_iid_branch_sampling_preserves_duplicates_and_masks_invalid():
+    import torch
+    params = TreeSearchParams(branch_sampling='sample_with_replacement')
+    # A one-token distribution must still produce k children, not one unique child.
+    lp = torch.tensor([-float('inf'), 0., float('nan')])
+    assert LLMEngine._select_tree_branch_token_ids(lp, 4, params) == [1, 1, 1, 1]
+    engine = object.__new__(LLMEngine)
+    engine._get_tree_decoding_max_token_id = lambda _: 2
+    assert engine._sanitize_tree_branch_token_ids([1, 1, 1, 1]) == [1, 1, 1, 1]
+
+
+def test_iid_branch_sampling_matches_categorical_probabilities():
+    import torch
+    torch.manual_seed(123)
+    params = TreeSearchParams(branch_sampling='sample_with_replacement')
+    draws = LLMEngine._select_tree_branch_token_ids(torch.tensor([.8, .2]).log(), 20000, params)
+    assert abs(draws.count(0) / len(draws) - .8) < .015
+
+
+def test_iid_child_streams_are_distinct():
+    import ast
+    import hashlib
+    from pathlib import Path
+    import vllm.sequence
+    source = ast.parse(Path(vllm.sequence.__file__).read_text())
+    gate = next(n for n in ast.walk(source) if isinstance(n, ast.If)
+                and 'sample_with_replacement' in ast.unparse(n.test))
+    seeds=[]
+    for i in range(4):
+        params=SimpleNamespace(tree_search_params=TreeSearchParams(branch_sampling='sample_with_replacement'))
+        namespace=dict(params=params,parent_seq_group=SimpleNamespace(sampling_params=SimpleNamespace(seed=42)),i=i,hashlib=hashlib)
+        exec(compile(ast.Module(body=[gate],type_ignores=[]),'actual-child-seed','exec'),namespace)
+        seeds.append(params.seed)
+    assert len(set(seeds))==4

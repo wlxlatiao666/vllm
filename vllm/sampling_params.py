@@ -129,6 +129,9 @@ class TreeSearchParams:
     # immediate entropy path, while a numeric tau selects entropy + WAAD.
     branch_trigger_mode: Optional[str] = None
     random_branch_probability: float = 0.2
+    # Frozen ABCD hidden-state classifier. Threshold is a raw logit, not U.
+    branch_probe_path: Optional[str] = None
+    branch_probe_threshold: Optional[float] = None
     # Maximum number of complete leaf candidates. Internal tree nodes do not
     # count toward this limit. None keeps the legacy unbounded behaviour.
     max_num_leaves: Optional[int] = None
@@ -140,6 +143,7 @@ class TreeSearchParams:
     #              the segment-level advantage feeds on).
     #   "topk"   — legacy deterministic top-k by logprob (near-duplicate
     #              siblings; kept for ablation).
+    # "sample_with_replacement": k independent categorical draws; duplicates stay.
     branch_sampling: str = "sample"
     # Temperature applied to the branch-point distribution before sampling.
     # 1.0 samples exactly from the model's next-token distribution; >1.0
@@ -147,7 +151,16 @@ class TreeSearchParams:
     branch_temperature: float = 1.0
 
     def __post_init__(self) -> None:
-        valid_modes = {"random", "entropy", "entropy_waad"}
+        valid_modes = {"random", "entropy", "entropy_waad", "probe", "probe_entropy"}
+        if self.branch_trigger_mode in {"probe", "probe_entropy"}:
+            if not self.branch_probe_path:
+                raise ValueError("probe trigger requires branch_probe_path")
+            if (self.branch_probe_threshold is None
+                    or not isinstance(self.branch_probe_threshold, Real)
+                    or not math.isfinite(float(self.branch_probe_threshold))):
+                raise ValueError("probe trigger requires a finite raw-logit threshold")
+        if self.branch_trigger_mode == "probe_entropy" and not math.isfinite(self.entropy_threshold):
+            raise ValueError("probe_entropy requires a finite entropy threshold")
         if (self.branch_trigger_mode is not None
                 and self.branch_trigger_mode not in valid_modes):
             raise ValueError(
@@ -174,7 +187,7 @@ class TreeSearchParams:
             raise ValueError(
                 "max_num_leaves must be a positive integer or None, got "
                 f"{self.max_num_leaves!r}.")
-        valid_sampling = {"sample", "topk"}
+        valid_sampling = {"sample", "sample_with_replacement", "topk"}
         if self.branch_sampling not in valid_sampling:
             raise ValueError(
                 "branch_sampling must be one of "
@@ -632,6 +645,23 @@ class SamplingParams(
     def bad_words_token_ids(self) -> Optional[list[list[int]]]:
         # For internal use only. Backward compatibility not guaranteed
         return self._bad_words_token_ids
+
+    def clone_for_tree_root(self, root_index: int) -> "SamplingParams":
+        """Isolate mutable tree state and seeded RNG for an independent root.
+
+        The caller supplies a unique root index within its generation batch.
+        Unseeded requests use the engine RNG as usual. Repeated token samples
+        remain separate children; this method does not deduplicate them.
+        """
+        if root_index < 0:
+            raise ValueError("root_index must be non-negative")
+        import hashlib
+        params = self.clone()
+        params.n = 1
+        if self.seed is not None:
+            payload = f"tree-root:{self.seed}:{root_index}".encode()
+            params.seed = int.from_bytes(hashlib.sha256(payload).digest()[:4], "little")
+        return params
 
     def clone(self) -> "SamplingParams":
         """Deep copy, but maybe not the LogitsProcessor objects.

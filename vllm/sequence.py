@@ -3,6 +3,7 @@
 """Sequence and its related classes."""
 import copy
 import enum
+import hashlib
 from abc import ABC, abstractmethod
 from array import array
 from collections import defaultdict
@@ -1621,6 +1622,12 @@ class ParallelSampleSequenceGroup(SequenceGroupBase):
             self.seq_id_to_index[request_id_i] = i + original_seqs_length
             params = self.assembled_seq_group.sampling_params.clone()
             params.n = 1
+            if (params.tree_search_params.branch_sampling == "sample_with_replacement"
+                    and parent_seq_group.sampling_params.seed is not None):
+                # Distinct RNG streams even when siblings start with the same token.
+                parent_seed = parent_seq_group.sampling_params.seed
+                payload = f"tree-iid-child:{parent_seed}:{i}".encode()
+                params.seed = int.from_bytes(hashlib.sha256(payload).digest()[:4], "little")
             params.tree_search_params.enable_tree_search = False
             params.max_tokens = parent_seq_group.sampling_params.max_tokens - parent_seq.get_output_len()
             if deferred:

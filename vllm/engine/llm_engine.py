@@ -1511,6 +1511,7 @@ class LLMEngine:
             return
         logprobs = outputs[0].logprobs
         importance_scores = getattr(outputs[0], 'importance_scores', None)
+        probe_scores = getattr(outputs[0], 'branch_probe_scores', None)
         if logprobs is None:
             return
 
@@ -1619,7 +1620,10 @@ class LLMEngine:
                             request_id].sampling_params.tree_search_params.has_pending_branch = False
             else:
                 # Entropy-only and random-position modes branch immediately.
-                if self._should_create_branches(seq, row_logprobs, sampling_params):
+                if self._should_create_branches(
+                        seq, row_logprobs, sampling_params,
+                        probe_score=(probe_scores[lp_idx]
+                                     if probe_scores is not None else None)):
                     top_k = min(num_branches, row_logprobs.shape[-1])
                     if top_k == 0:
                         continue
@@ -1654,7 +1658,7 @@ class LLMEngine:
 
     @staticmethod
     def _select_tree_branch_token_ids(row_logprobs, k, tree_params):
-        """Choose up to ``k`` DISTINCT branch-continuation token ids (B2).
+        """Choose branch tokens; sample_with_replacement preserves repeated draws.
 
         ``branch_sampling="sample"`` (default): sample without replacement from
         ``softmax(row_logprobs / branch_temperature)`` using the Gumbel-top-k
@@ -1668,10 +1672,10 @@ class LLMEngine:
 
         Returns a python list of token ids (length <= k).
         """
-        k = min(int(k), row_logprobs.shape[-1])
+        mode = getattr(tree_params, "branch_sampling", "sample")
+        k = int(k) if mode == "sample_with_replacement" else min(int(k), row_logprobs.shape[-1])
         if k <= 0:
             return []
-        mode = getattr(tree_params, "branch_sampling", "sample")
         if mode == "topk":
             _, ids = torch.topk(row_logprobs, k, dim=-1)
             return ids.tolist()
@@ -1683,6 +1687,9 @@ class LLMEngine:
             return []
         temp = getattr(tree_params, "branch_temperature", 1.0) or 1.0
         logits = logits / float(temp)
+        if mode == "sample_with_replacement":
+            logits = torch.where(finite, logits, torch.full_like(logits, float("-inf")))
+            return torch.multinomial(logits.softmax(-1), k, replacement=True).tolist()
         # Gumbel-top-k: adding i.i.d. Gumbel noise and taking the top-k is
         # exactly sampling k items WITHOUT replacement from softmax(logits).
         u = torch.rand_like(logits).clamp_(1e-20, 1.0)
@@ -1737,7 +1744,8 @@ class LLMEngine:
         state ^= state >> 31
         return state / float(1 << 64)
 
-    def _should_create_branches(self, seq, logprobs, sampling_params, importance_score=None):
+    def _should_create_branches(self, seq, logprobs, sampling_params,
+                                importance_score=None, probe_score=None):
         tree_params = sampling_params.tree_search_params
         if seq.tree_depth >= tree_params.max_tree_depth:
             return False
@@ -1746,6 +1754,14 @@ class LLMEngine:
             return False
 
         branch_trigger_mode = tree_params.resolved_branch_trigger_mode()
+        if branch_trigger_mode == "probe_entropy":
+            entropy = self._calculate_entropy(logprobs)
+            if not math.isfinite(entropy) or entropy < tree_params.entropy_threshold:
+                return False
+        if branch_trigger_mode in {"probe", "probe_entropy"}:
+            if probe_score is None or not math.isfinite(probe_score):
+                raise RuntimeError("Missing/nonfinite branch probe score; use V0 single-step decoding")
+            return probe_score >= tree_params.branch_probe_threshold
         if branch_trigger_mode == "random":
             return (self._tree_random_branch_value(seq, sampling_params)
                     < tree_params.random_branch_probability)

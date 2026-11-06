@@ -530,7 +530,9 @@ class Sequence:
         self._last_decoded_token_len: int = 0
         self._last_decoded_extra_token_len: int = 0
         # Deferred branching: pending state saved at high-entropy step (t1)
-        # self.pending_branch_logprobs: Optional["torch.Tensor"] = None
+        self.branch_logprob: float = 0.0
+        self.branch_path_logprob: float = 0.0
+        self.pending_branch_logprobs: Optional[dict[int, float]] = None
         self.pending_branch_token_ids: Optional[list] = None
 
         # Per-token stats collected when collect_threshold_stats=True
@@ -671,9 +673,7 @@ class Sequence:
         return self.data.get_prompt_len()
 
     def get_output_len(self) -> int:
-        if self.new_branch_token_id is None:
-            return self.data.get_output_len()
-        return self.data.get_output_len() + 1
+        return self.data.get_output_len()
 
     def get_token_ids(self) -> list[int]:
         return self.data.get_token_ids()
@@ -1577,7 +1577,8 @@ class ParallelSampleSequenceGroup(SequenceGroupBase):
         group.streaming = params.output_kind == RequestOutputKind.DELTA
         group.output_produced = False
 
-    def add_tree_branches(self, parent_req_id: str, new_token_ids: list[int], engine, deferred: bool = False):
+    def add_tree_branches(self, parent_req_id: str, new_token_ids: list[int], engine, deferred: bool = False,
+                          branch_logprobs: Optional[dict[int, float]] = None):
         valid_token_ids = engine._sanitize_tree_branch_token_ids(
             new_token_ids,
             self.assembled_seq_group.lora_request,
@@ -1595,9 +1596,20 @@ class ParallelSampleSequenceGroup(SequenceGroupBase):
                 parent_seq_group.sampling_params.tree_search_params.has_pending_branch = False
             return
 
+        if branch_logprobs is None or any(t not in branch_logprobs for t in valid_token_ids):
+            raise ValueError("Tree branching requires sampling log probabilities for every child")
+
         original_seqs_length = len(self.assembled_seq_group.seqs)
         parent_seq_group = self.to_be_finished[parent_req_id]
         parent_seq = parent_seq_group.seqs[0]
+        remaining_tokens = (parent_seq_group.sampling_params.max_tokens
+                            - parent_seq.get_output_len() + int(deferred))
+        if remaining_tokens <= 0:
+            parent_seq.pending_branch_token_ids = None
+            parent_seq.pending_branch_logprobs = None
+            if parent_seq_group.sampling_params.tree_search_params is not None:
+                parent_seq_group.sampling_params.tree_search_params.has_pending_branch = False
+            return
         parent_seq.is_leaf = False
         old_tokens = parent_seq.get_token_ids()
         parent_seq.status = SequenceStatus.FINISHED_STOPPED
@@ -1607,7 +1619,7 @@ class ParallelSampleSequenceGroup(SequenceGroupBase):
             new_tokens_base = old_tokens[:-2]
         else:
             new_tokens_base = old_tokens[:-1]
-        # parent_seq.pending_branch_logprobs = None
+        parent_seq.pending_branch_logprobs = None
         parent_seq.pending_branch_token_ids = None
         self.finish_seq(parent_seq_group)
         # print("valid_token_ids:", valid_token_ids)
@@ -1629,9 +1641,7 @@ class ParallelSampleSequenceGroup(SequenceGroupBase):
                 payload = f"tree-iid-child:{parent_seed}:{i}".encode()
                 params.seed = int.from_bytes(hashlib.sha256(payload).digest()[:4], "little")
             params.tree_search_params.enable_tree_search = False
-            params.max_tokens = parent_seq_group.sampling_params.max_tokens - parent_seq.get_output_len()
-            if deferred:
-                params.max_tokens += 1
+            params.max_tokens = remaining_tokens
             seq_group = engine._add_processed_request(
                 request_id_i,
                 processed_inputs=processed_inputs,
@@ -1650,6 +1660,9 @@ class ParallelSampleSequenceGroup(SequenceGroupBase):
             child_seq.parent_req_id = parent_req_id
             child_seq.parent_seq_id = parent_seq.seq_id
             child_seq.new_branch_token_id = token_id
+            child_seq.branch_logprob = branch_logprobs[token_id]
+            child_seq.branch_path_logprob = (
+                parent_seq.branch_path_logprob + child_seq.branch_logprob)
             child_seq.is_leaf = True
             self.assembled_seq_group.seqs.append(child_seq)
 

@@ -58,6 +58,9 @@ class CompletionOutput:
     entropy_list: list[float] = field(default_factory=list)
     importance_list: list[Optional[float]] = field(default_factory=list)
 
+    branch_logprob: float = 0.0
+    branch_path_logprob: float = 0.0
+
     def finished(self) -> bool:
         return self.finish_reason is not None
 
@@ -334,6 +337,8 @@ class RequestOutput:
                 output.is_leaf = getattr(seq, 'is_leaf', None)
                 output.tree_text = tree_text
                 output.tree_ids = tree_ids
+                output.branch_logprob = seq.branch_logprob
+                output.branch_path_logprob = seq.branch_path_logprob
                 output.entropy_list = list(getattr(seq, 'entropy_list', []))
                 output.importance_list = list(getattr(seq, 'importance_list', []))
 
@@ -353,6 +358,8 @@ class RequestOutput:
                     getattr(seq, 'is_leaf', None),
                     tree_text=tree_text,
                     tree_ids=tree_ids,
+                    branch_logprob=seq.branch_logprob,
+                    branch_path_logprob=seq.branch_path_logprob,
                     entropy_list=list(getattr(seq, 'entropy_list', [])),
                     importance_list=list(getattr(seq, 'importance_list', [])))
 

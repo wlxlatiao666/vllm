@@ -1582,14 +1582,16 @@ class LLMEngine:
                             branch_token_ids,
                             self,
                             deferred=True,
+                            branch_logprobs=seq.pending_branch_logprobs,
                         )
                     else:
                         seq.pending_branch_token_ids = None
+                        seq.pending_branch_logprobs = None
                         current_group.to_be_finished[
                             request_id].sampling_params.tree_search_params.has_pending_branch = False
                 else:
-                    # seq.pending_branch_logprobs = None
                     seq.pending_branch_token_ids = None
+                    seq.pending_branch_logprobs = None
                     current_group.to_be_finished[request_id].sampling_params.tree_search_params.has_pending_branch = False
             elif branch_trigger_mode == "entropy_waad":
                 # Phase A: entropy + WAAD defers branching to the next step so
@@ -1612,10 +1614,13 @@ class LLMEngine:
                         current_group, branch_token_ids, tsp)
                     if branch_token_ids:
                         seq.pending_branch_token_ids = branch_token_ids
+                        seq.pending_branch_logprobs = self._tree_selected_branch_logprobs(
+                            row_logprobs, branch_token_ids, tsp)
                         current_group.to_be_finished[
                             request_id].sampling_params.tree_search_params.has_pending_branch = True
                     else:
                         seq.pending_branch_token_ids = None
+                        seq.pending_branch_logprobs = None
                         current_group.to_be_finished[
                             request_id].sampling_params.tree_search_params.has_pending_branch = False
             else:
@@ -1637,7 +1642,9 @@ class LLMEngine:
                         current_group, branch_token_ids, tsp)
                     if branch_token_ids:
                         current_group.add_tree_branches(
-                            request_id, branch_token_ids, self)
+                            request_id, branch_token_ids, self,
+                            branch_logprobs=self._tree_selected_branch_logprobs(
+                                row_logprobs, branch_token_ids, tsp))
 
     @staticmethod
     def _cap_tree_branch_token_ids(current_group, token_ids, tree_params):
@@ -1655,6 +1662,24 @@ class LLMEngine:
             return []
         capped = token_ids[:max_children]
         return capped if len(capped) >= 2 else []
+
+    @staticmethod
+    def _tree_selected_branch_logprobs(row_logprobs, token_ids, tree_params):
+        """Categorical token masses used by the branch sampler.
+
+        Preserve the full candidate distribution: do not renormalize over only
+        the selected siblings. For without-replacement sampling these are the
+        base categorical masses, not draw-order inclusion probabilities.
+        """
+        logits = row_logprobs.float()
+        logits = torch.where(torch.isfinite(logits), logits,
+                             torch.full_like(logits, float("-inf")))
+        temperature = getattr(tree_params, "branch_temperature", 1.0) or 1.0
+        log_probs = torch.log_softmax(logits / float(temperature), dim=-1)
+        values = log_probs[token_ids]
+        if not torch.isfinite(values).all():
+            raise ValueError("Tree branch tokens must have finite sampling log probabilities")
+        return dict(zip(token_ids, values.tolist()))
 
     @staticmethod
     def _select_tree_branch_token_ids(row_logprobs, k, tree_params):

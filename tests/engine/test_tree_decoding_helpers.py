@@ -110,3 +110,87 @@ def test_iid_child_streams_are_distinct():
         exec(compile(ast.Module(body=[gate],type_ignores=[]),'actual-child-seed','exec'),namespace)
         seeds.append(params.seed)
     assert len(set(seeds))==4
+
+
+def test_branch_credit_uses_tempered_full_distribution():
+    import math
+    import torch
+    params = TreeSearchParams(branch_temperature=2.0)
+    values = LLMEngine._tree_selected_branch_logprobs(
+        torch.tensor([.64, .16, .20, 0.]).log(), [0, 1, 0], params)
+    normalizer = .8 + .4 + math.sqrt(.2)
+    assert math.isclose(math.exp(values[0]), .8 / normalizer, rel_tol=1e-6)
+    assert math.isclose(math.exp(values[1]), .4 / normalizer, rel_tol=1e-6)
+    assert sum(map(math.exp, values.values())) < 1.0
+
+
+def test_branch_credit_rejects_zero_probability_token():
+    import pytest
+    import torch
+    with pytest.raises(ValueError, match="finite"):
+        LLMEngine._tree_selected_branch_logprobs(
+            torch.tensor([0., -float('inf')]), [1], TreeSearchParams())
+
+
+def test_branch_children_inherit_path_probability():
+    import math
+    from vllm.sequence import ParallelSampleSequenceGroup
+    # Exercise actual branch construction without allocating model/KV state.
+    for deferred in (False, True):
+        params = SimpleNamespace(
+            tree_search_params=SimpleNamespace(branch_sampling='sample', enable_tree_search=True),
+            seed=None, max_tokens=20)
+        import copy
+        params.clone = lambda: copy.deepcopy(params)
+        parent = SimpleNamespace(
+            seq_id=1, branch_path_logprob=math.log(.6),
+            get_token_ids=lambda: [10, 11, 12, 13], get_output_len=lambda: 2,
+            tree_depth=1, pending_branch_token_ids=[20, 21],
+            pending_branch_logprobs={20: math.log(.5), 21: math.log(.2)})
+        parent_group = SimpleNamespace(seqs=[parent], sampling_params=params)
+        assembled = SimpleNamespace(
+            seqs=[parent], sampling_params=params, arrival_time=0,
+            lora_request=None, prompt_adapter_request=None,
+            trace_headers=None, priority=0)
+        group = SimpleNamespace(assembled_seq_group=assembled,
+                                to_be_finished={'parent': parent_group},
+                                seq_id_to_index={}, finish_seq=lambda _: None)
+        engine = SimpleNamespace(
+            _sanitize_tree_branch_token_ids=lambda ids, _: ids,
+            _add_processed_request=lambda *args, **kwargs: SimpleNamespace(seqs=[SimpleNamespace()]),
+            seq_id_to_seq_group={})
+        ParallelSampleSequenceGroup.add_tree_branches(
+            group, 'parent', [20, 21], engine, deferred=deferred,
+            branch_logprobs=parent.pending_branch_logprobs)
+        assert math.isclose(math.exp(assembled.seqs[1].branch_path_logprob), .3)
+        assert math.isclose(math.exp(assembled.seqs[2].branch_path_logprob), .12)
+        assert parent.pending_branch_logprobs is None
+
+
+def test_deferred_branch_credit_uses_saved_step_distribution():
+    import torch
+    engine = object.__new__(LLMEngine)
+    params = SimpleNamespace(tree_search_params=TreeSearchParams(
+        enable_tree_search=True, branch_trigger_mode='entropy_waad',
+        tau_importance=.1, entropy_threshold=0., min_seg_length=0,
+        branching_factor=2, max_tree_depth=3))
+    seq = SimpleNamespace(pending_branch_token_ids=None, tree_depth=0,
+                          get_output_len=lambda: 3, is_finished=lambda: False)
+    captured = []
+    group = SimpleNamespace(
+        assembled_seq_group=SimpleNamespace(sampling_params=params, seqs=[seq], lora_request=None),
+        to_be_finished={'request': SimpleNamespace(sampling_params=params)},
+        seq_id_to_index={'request': 0},
+        add_tree_branches=lambda *args, **kwargs: captured.append(kwargs))
+    engine.seq_id_to_seq_group = {'request': group}
+    engine._get_tree_decoding_max_token_id = lambda _: 1
+    engine._select_tree_branch_token_ids = lambda *_: [0, 1]
+    metadata = [SimpleNamespace(do_sample=True, is_prompt=False, request_id='request')]
+    first = torch.tensor([[.8, .2]]).log()
+    engine._process_tree_decoding([SimpleNamespace(logprobs=first)], metadata)
+    assert seq.pending_branch_token_ids == [0, 1]
+    engine._process_tree_decoding(
+        [SimpleNamespace(logprobs=torch.tensor([[.1, .9]]).log(), importance_scores=[1.])],
+        metadata)
+    assert captured[0]['deferred'] is True
+    torch.testing.assert_close(torch.tensor(list(captured[0]['branch_logprobs'].values())), first[0])

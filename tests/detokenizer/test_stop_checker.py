@@ -68,6 +68,7 @@ def test_stop_on_eos_token(text_wo_eos: str, eos_token: str, eos_token_id: int,
 
     # Note that `stop` and `stop_token_ids` are not specified
     sampling_params = SamplingParams(
+        max_tokens=1024,
         min_tokens=1,
         ignore_eos=ignore_eos,
         include_stop_str_in_output=include_stop_str_in_output)

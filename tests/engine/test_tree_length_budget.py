@@ -38,7 +38,7 @@ def test_stop_after_budget_overshoot():
 @pytest.mark.parametrize('deferred', [False, True])
 @pytest.mark.parametrize('remaining', [-63, 0, 1, 5])
 def test_branch_budget_before_parent_mutation(deferred, remaining):
-    params = SamplingParams(max_tokens=70)
+    params = SamplingParams(max_tokens=70, temperature=0.7, top_p=1.0, top_k=20)
     from vllm.sampling_params import TreeSearchParams
     params.tree_search_params = TreeSearchParams()
     parent = SimpleNamespace(
@@ -75,5 +75,8 @@ def test_branch_budget_before_parent_mutation(deferred, remaining):
         assert parent.pending_branch_logprobs is None
     else:
         assert requests[0].max_tokens == remaining
+        assert requests[0].temperature == 0.7
+        assert requests[0].top_p == 1.0
+        assert requests[0].top_k == 20
         assert finished == [parent_group]
         assert not parent.is_leaf

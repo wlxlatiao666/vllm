@@ -5,6 +5,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from vllm.engine.llm_engine import LLMEngine
 from vllm.sampling_params import TreeSearchParams
 
@@ -112,15 +114,15 @@ def test_iid_child_streams_are_distinct():
     assert len(set(seeds))==4
 
 
-def test_branch_credit_uses_tempered_full_distribution():
+@pytest.mark.parametrize('legacy_temperature', [None, 0.7, 1.0, 2.0])
+def test_branch_credit_reuses_rollout_distribution(legacy_temperature):
     import math
     import torch
-    params = TreeSearchParams(branch_temperature=2.0)
+    params = TreeSearchParams(branch_temperature=legacy_temperature)
     values = LLMEngine._tree_selected_branch_logprobs(
         torch.tensor([.64, .16, .20, 0.]).log(), [0, 1, 0], params)
-    normalizer = .8 + .4 + math.sqrt(.2)
-    assert math.isclose(math.exp(values[0]), .8 / normalizer, rel_tol=1e-6)
-    assert math.isclose(math.exp(values[1]), .4 / normalizer, rel_tol=1e-6)
+    assert math.isclose(math.exp(values[0]), .64, rel_tol=1e-6)
+    assert math.isclose(math.exp(values[1]), .16, rel_tol=1e-6)
     assert sum(map(math.exp, values.values())) < 1.0
 
 
@@ -194,3 +196,51 @@ def test_deferred_branch_credit_uses_saved_step_distribution():
         metadata)
     assert captured[0]['deferred'] is True
     torch.testing.assert_close(torch.tensor(list(captured[0]['branch_logprobs'].values())), first[0])
+
+
+@pytest.mark.parametrize('temperature,top_p,top_k', [
+    (0.7, 1.0, 20), (0.7, 0.8, 20), (1.2, 0.9, 8),
+])
+@pytest.mark.parametrize('legacy_temperature', [None, 0.7, 2.0])
+def test_branches_use_regular_sampler_probabilities(
+        monkeypatch, temperature, top_p, top_k, legacy_temperature):
+    import torch
+    from vllm.model_executor.layers.sampler import _apply_top_k_top_p
+
+    # Exercise the actual regular sampler's temperature + top-k/top-p path.
+    logits = torch.linspace(-2., 2., 40).unsqueeze(0) / temperature
+    filtered = _apply_top_k_top_p(
+        logits, torch.tensor([top_p]), torch.tensor([top_k]))
+    probabilities = filtered.softmax(-1)[0]
+    logprobs = filtered.log_softmax(-1)[0]
+    kept = torch.isfinite(logprobs).nonzero().flatten()
+    assert len(kept) <= top_k
+    if top_p == 1.0:
+        assert len(kept) == top_k
+    sampled = [int(kept[-1]), int(kept[-2])]
+    calls = []
+
+    def capture_multinomial(probs, count, replacement):
+        calls.append(count)
+        assert count == 2 and replacement
+        torch.testing.assert_close(probs, probabilities)
+        assert torch.count_nonzero(probs[~torch.isfinite(logprobs)]) == 0
+        return torch.tensor(sampled)
+
+    monkeypatch.setattr(torch, 'multinomial', capture_multinomial)
+    params = TreeSearchParams(branch_sampling='sample_with_replacement',
+                              branch_temperature=legacy_temperature)
+    assert LLMEngine._select_tree_branch_token_ids(logprobs, 2, params) == sampled
+    assert calls == [2]
+    credit = LLMEngine._tree_selected_branch_logprobs(logprobs, sampled, params)
+    torch.testing.assert_close(torch.tensor([credit[i] for i in sampled]),
+                               logprobs[sampled])
+
+
+def test_legacy_branch_temperature_warns(monkeypatch):
+    import vllm.sampling_params as sampling_params
+    messages = []
+    monkeypatch.setattr(sampling_params.logger, 'warning', messages.append)
+    TreeSearchParams(branch_temperature=0.7)
+    assert len(messages) == 1
+    assert 'branch_temperature is deprecated and ignored' in messages[0]

@@ -1674,8 +1674,9 @@ class LLMEngine:
         logits = row_logprobs.float()
         logits = torch.where(torch.isfinite(logits), logits,
                              torch.full_like(logits, float("-inf")))
-        temperature = getattr(tree_params, "branch_temperature", 1.0) or 1.0
-        log_probs = torch.log_softmax(logits / float(temperature), dim=-1)
+        # The sampler already applied temperature and top-k/top-p filtering.
+        # Record the same distribution used for ordinary and branch sampling.
+        log_probs = torch.log_softmax(logits, dim=-1)
         values = log_probs[token_ids]
         if not torch.isfinite(values).all():
             raise ValueError("Tree branch tokens must have finite sampling log probabilities")
@@ -1686,11 +1687,9 @@ class LLMEngine:
         """Choose branch tokens; sample_with_replacement preserves repeated draws.
 
         ``branch_sampling="sample"`` (default): sample without replacement from
-        ``softmax(row_logprobs / branch_temperature)`` using the Gumbel-top-k
-        trick. This produces diverse, on-policy siblings — the sibling contrast
-        that segment-level advantage relies on — instead of the near-duplicate
-        continuations that deterministic top-k yields at a genuine (high
-        entropy) branch point.
+        already processed rollout distribution using the Gumbel-top-k trick.
+        The sampler has applied SamplingParams.temperature, top_k and top_p;
+        do not apply another temperature or change the candidate support here.
 
         ``branch_sampling="topk"``: legacy deterministic argmax top-k, kept for
         ablation.
@@ -1710,8 +1709,7 @@ class LLMEngine:
         n_finite = int(finite.sum().item())
         if n_finite == 0:
             return []
-        temp = getattr(tree_params, "branch_temperature", 1.0) or 1.0
-        logits = logits / float(temp)
+        # Reuse the ordinary sampler distribution, including its token mask.
         if mode == "sample_with_replacement":
             logits = torch.where(finite, logits, torch.full_like(logits, float("-inf")))
             return torch.multinomial(logits.softmax(-1), k, replacement=True).tolist()

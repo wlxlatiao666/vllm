@@ -137,18 +137,16 @@ class TreeSearchParams:
     max_num_leaves: Optional[int] = None
     # How the branch-continuation tokens are chosen at a branch point (B2).
     #   "sample" — sample `branching_factor` DISTINCT tokens without
-    #              replacement from softmax(logprobs / branch_temperature) via
-    #              Gumbel-top-k. Yields diverse, on-policy siblings; this is the
-    #              recommended setting for RL rollouts (sibling contrast is what
-    #              the segment-level advantage feeds on).
+    #              replacement from the processed rollout distribution via
+    #              Gumbel-top-k. With-replacement sampling below uses the same
+    #              categorical distribution as ordinary next-token sampling.
     #   "topk"   — legacy deterministic top-k by logprob (near-duplicate
     #              siblings; kept for ablation).
     # "sample_with_replacement": k independent categorical draws; duplicates stay.
     branch_sampling: str = "sample"
-    # Temperature applied to the branch-point distribution before sampling.
-    # 1.0 samples exactly from the model's next-token distribution; >1.0
-    # increases sibling diversity. Only used when branch_sampling="sample".
-    branch_temperature: float = 1.0
+    # Deprecated compatibility field, ignored. Branches always inherit the
+    # ordinary SamplingParams.temperature, top_k and top_p distribution.
+    branch_temperature: Optional[float] = None
 
     def __post_init__(self) -> None:
         valid_modes = {"random", "entropy", "entropy_waad", "probe", "probe_entropy"}
@@ -192,13 +190,18 @@ class TreeSearchParams:
             raise ValueError(
                 "branch_sampling must be one of "
                 f"{sorted(valid_sampling)}, got {self.branch_sampling!r}.")
-        if (isinstance(self.branch_temperature, bool)
-                or not isinstance(self.branch_temperature, Real)
-                or not math.isfinite(float(self.branch_temperature))
-                or self.branch_temperature <= 0.0):
-            raise ValueError(
-                "branch_temperature must be a finite positive number, got "
-                f"{self.branch_temperature!r}.")
+        if self.branch_temperature is not None:
+            if (isinstance(self.branch_temperature, bool)
+                    or not isinstance(self.branch_temperature, Real)
+                    or not math.isfinite(float(self.branch_temperature))
+                    or self.branch_temperature <= 0.0):
+                raise ValueError(
+                    "branch_temperature must be a finite positive number or None, got "
+                    f"{self.branch_temperature!r}.")
+            logger.warning(
+                "branch_temperature is deprecated and ignored; branches reuse "
+                "SamplingParams.temperature, top_k and top_p. Remove the legacy "
+                "branch_temperature setting.")
 
     def resolved_branch_trigger_mode(self) -> str:
         """Resolve an explicit trigger mode while preserving old configs."""
